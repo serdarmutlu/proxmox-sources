@@ -107,8 +107,13 @@ Private interconnect IP'leri (`192.168.1.101/102`), hostname'ler, şifreler ve A
   kalırsa her açılışta `/etc/hosts` yeniden yazılır ve RAC kayıtları kaybolur. Ağ
   ayarları NetworkManager'da kalır.
 - `/vagrant*` symlink'leri ve `/vagrant_software` NFS mount'u oluşturulur.
-- Oracle rollerine `libxcrypt-compat` kurulur. 19c home'undaki perl `libcrypt.so.1`
-  ister; oraclebase box'ında bu paket hazır gelir, OL9 cloud imajında ise yoktur.
+- Oracle rollerine oraclebase box'ında hazır gelen ama OL9 cloud imajında olmayan iki
+  paket kurulur:
+  - `libxcrypt-compat`: 19c home'undaki perl `libcrypt.so.1` ister.
+  - `perl` (tüm core modülleriyle): OJVM yamasının `javavm_refresh` make hedefi
+    `update_javavm_binaries.pl` script'ini `/usr/bin/perl` ile çalıştırır ve `File::Copy`
+    modülüne ihtiyaç duyar. Bu modül eksikse `Re-link fails on target "javavm_refresh"`
+    hatası alınır.
 - Kurulumdan önce disk kontrolü yapılır: beklenen her seri numarası tam olarak bir
   diskte bulunmalı (RAC node'larında `U01` ve beş ASM diski, standby'da `U01`) ve u01
   diski boş olmalı. Bulunan eşleşmeler log'a yazılır.

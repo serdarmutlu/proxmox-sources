@@ -368,9 +368,13 @@ mkdir -p /vagrant_software
 EOF
   if [ "$r" != dns ]; then
     cat <<'EOF'
-# The 19c home's perl needs libcrypt.so.1. The oraclebase Vagrant box ships it;
-# the OL9 cloud image does not, and oracle-database-preinstall-19c does not pull it.
-rpm -q libxcrypt-compat >/dev/null || dnf install -y -q libxcrypt-compat
+# Packages the oraclebase Vagrant box ships but the OL9 cloud image lacks:
+# - libxcrypt-compat: libcrypt.so.1 for the perl inside the 19c home
+# - perl (full core modules): the OJVM patch's javavm_refresh make target runs
+#   javavm/install/update_javavm_binaries.pl with /usr/bin/perl and needs
+#   File::Copy, which the minimal perl-interpreter pulled in by
+#   oracle-database-preinstall-19c does not include.
+rpm -q libxcrypt-compat perl >/dev/null || dnf install -y -q libxcrypt-compat perl
 EOF
   fi
   if [ "$r" != dns ] && [ "$SOFTWARE_MODE" = nfs ]; then
