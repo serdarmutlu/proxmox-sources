@@ -260,8 +260,8 @@ create_vm() {
 
   if vm_exists "$id"; then
     log "$name ($id) zaten var, atlanıyor."
-    [ -n "$u01" ] && ensure_u01_serial "$id"
-    return
+    if [ -n "$u01" ]; then ensure_u01_serial "$id"; fi
+    return 0
   fi
   log "$name ($id) oluşturuluyor: $ip"
   qm clone "$TEMPLATE_ID" "$id" --name "$name" --full 1 --storage "$STORAGE" >/dev/null
