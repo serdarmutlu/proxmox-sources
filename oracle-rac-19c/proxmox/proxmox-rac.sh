@@ -6,9 +6,10 @@
 # ../dns ../node1 ../node2 ../standby ../shared_scripts run UNCHANGED. The script
 # rebuilds the environment the Vagrant boxes gave them:
 #   /vagrant_config, /vagrant_scripts, /vagrant, /vagrant_software, a "vagrant"
-#   user, root password login, sda=root / sdb=u01 / sdc..sdg=shared ASM disks.
-# The only edits are applied to a copy at push time (install.env public IP plan
-# and NIC detection, dnsmasq interface name). Details in README.tr.md.
+#   user, root password login, a /u01 disk and five shared ASM disks.
+# The only edits are applied to a copy at push time: install.env public IP plan
+# and NIC detection, dnsmasq interface name, and overrides/ (disks found by
+# serial number instead of sdX order). Details in README.tr.md.
 #
 # Run on the Proxmox host as root. LAB_ENV selects the environment file
 # (minipc -> lab.env.minipc, cloud -> lab.env.cloud, or a path):
@@ -50,7 +51,6 @@ SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/n
           -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=60 -o ServerAliveCountMax=10)
 
 ASM_SLOTS=(2 3 4 5 6)
-ASM_DEVS=(sdc sdd sde sdf sdg)
 ASM_SERIALS=(ASMCRS1 ASMCRS2 ASMCRS3 ASMDATA1 ASMRECO1)
 ROLES_ORDER=(dns node2 node1 standby)       # same order as the Vagrant README
 
@@ -238,6 +238,17 @@ create_shared_disks() {
   log "ASM diskleri oluşturuldu (sahip VM $SHARED_OWNER_ID)."
 }
 
+# VMs created by the first version had no serial on the /u01 disk; add it.
+ensure_u01_serial() {
+  local id=$1 cur
+  cur=$(qm config "$id" | sed -n 's/^scsi1: //p')
+  [ -n "$cur" ] || return 0
+  case $cur in *serial=*) return 0 ;; esac
+  qm status "$id" | grep -q running && die "VM $id çalışıyor; u01 diskine seri numarası eklemek için önce kapatın: qm stop $id"
+  qm set "$id" --scsi1 "${cur},serial=U01" >/dev/null
+  log "VM $id: u01 diskine serial=U01 eklendi."
+}
+
 shared_vol() {   # volume id of shared slot N on the owner VM
   qm config "$SHARED_OWNER_ID" | sed -n "s/^scsi$1: \([^,]*\),.*/\1/p"
 }
@@ -247,7 +258,11 @@ create_vm() {
   id=$(role_id "$r"); name=$(role_host "$r"); ip=$(role_ip "$r")
   mem=$(role_mem "$r"); cores=$(role_cores "$r"); u01=$(role_u01 "$r"); priv=$(role_priv "$r")
 
-  if vm_exists "$id"; then log "$name ($id) zaten var, atlanıyor."; return; fi
+  if vm_exists "$id"; then
+    log "$name ($id) zaten var, atlanıyor."
+    [ -n "$u01" ] && ensure_u01_serial "$id"
+    return
+  fi
   log "$name ($id) oluşturuluyor: $ip"
   qm clone "$TEMPLATE_ID" "$id" --name "$name" --full 1 --storage "$STORAGE" >/dev/null
   qm set "$id" --memory "$mem" --balloon 0 --cores "$cores" --cpu host --onboot 0 \
@@ -256,14 +271,14 @@ create_vm() {
     --ipconfig0 "ip=${ip}/${PUBLIC_PREFIX},gw=${PUBLIC_GW}" >/dev/null
   qm set "$id" --ciupgrade 0 >/dev/null 2>&1 || true      # PVE >= 8.1
 
-  # sdb = /u01 (prepare_u01_disk.sh formats /dev/sdb)
-  [ -n "$u01" ] && qm set "$id" --scsi1 "${STORAGE}:${u01},discard=on" >/dev/null
+  # /u01 disk. The guest finds it by serial (overrides/shared_scripts), not as sdb.
+  [ -n "$u01" ] && qm set "$id" --scsi1 "${STORAGE}:${u01},discard=on,serial=U01" >/dev/null
 
   if is_rac "$r"; then
     qm set "$id" --net1 "virtio,bridge=${PRIVATE_BRIDGE},mtu=${PRIVATE_MTU}" \
                  --ipconfig1 "ip=${priv}/24" >/dev/null
-    # sdc..sdg = shared ASM disks. One virtio-scsi-pci controller, targets 0..6,
-    # so device names come out in slot order on both nodes.
+    # Shared ASM disks. sdX names are NOT stable (async SCSI probing), so every
+    # disk carries a fixed serial and the guest scripts resolve them by serial.
     local i slot vol spec
     for i in "${!ASM_SLOTS[@]}"; do
       slot=${ASM_SLOTS[$i]}; vol=$(shared_vol "$slot")
@@ -313,6 +328,9 @@ export NET_DEVICE1=\$(_ol9_dev_for_subnet ${LAB_PUBLIC_SUBNET}/${PUBLIC_PREFIX})
 export NET_DEVICE2=\$(_ol9_dev_for_subnet \${PRIVATE_SUBNET}/24)
 EOF
 
+  # Serial-based disk handling (prepare_u01_disk.sh, configure_shared_disks.sh).
+  cp -a "$SCRIPT_DIR/overrides/." "$STAGE/"
+
   # dnsmasq listens on a hard-coded eth1; use the detected public interface.
   sed -i 's/interface=eth1|g/interface=${NET_DEVICE1}|g/' "$STAGE/dns/scripts/dnsmasq_setup.sh"
   grep -q 'interface=${NET_DEVICE1}' "$STAGE/dns/scripts/dnsmasq_setup.sh" \
@@ -357,20 +375,18 @@ EOF
   fi
 }
 
-verify_disks() {   # same layout on both RAC nodes, else the udev rules would mismatch
-  local r=$1 ip=$2 pairs=""
-  if is_rac "$r"; then
-    local i; for i in "${!ASM_DEVS[@]}"; do pairs="$pairs ${ASM_DEVS[$i]}:${ASM_SERIALS[$i]}"; done
-  fi
+verify_disks() {   # every expected serial present exactly once; /u01 disk still empty
+  local r=$1 ip=$2 serials="U01"
+  is_rac "$r" && serials="$serials ${ASM_SERIALS[*]}"
   rssh "$ip" "bash -s" <<EOF
 set -e
-[ -b /dev/sdb ] || { echo "/dev/sdb (u01) yok"; exit 1; }
-[ "\$(lsblk -no NAME /dev/sdb | wc -l)" = 1 ] || { echo "/dev/sdb boş değil (bölüm var)"; exit 1; }
-for p in $pairs; do
-  d=\${p%%:*}; e=\${p##*:}
-  s=\$(lsblk -dno SERIAL /dev/\$d 2>/dev/null | tr -d ' ')
-  case "\$s" in *"\$e") ;; *) echo "/dev/\$d seri=\$s, beklenen=\$e"; exit 1;; esac
+. /vagrant_scripts/disk_by_serial.sh
+for s in $serials; do
+  d=\$(disk_by_serial \$s)
+  echo "  \$s -> \$d"
 done
+u=\$(disk_by_serial U01)
+[ "\$(lsblk -no NAME \$u | wc -l)" = 1 ] || { echo "\$u (u01) boş değil (bölüm var)"; exit 1; }
 EOF
 }
 
@@ -432,7 +448,8 @@ provision_role() {
 
   if [ "$r" != dns ]; then
     log "$r: disk düzeni kontrol ediliyor"
-    verify_disks "$r" "$ip" || die "$r: disk düzeni beklenenden farklı; kurulum başlatılmadı."
+    verify_disks "$r" "$ip" \
+      || die "$r: diskler seri numarasıyla bulunamadı; kurulum başlatılmadı. İlk sürümle oluşturulan VM'lerde: qm stop $id; LAB_ENV=$LAB_ENV $0 create"
   fi
 
   log "$r: Vagrant provisioning başlıyor (log: $logf)"
