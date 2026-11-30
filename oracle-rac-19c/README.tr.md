@@ -17,6 +17,9 @@ STANDBY FROM ACTIVE DATABASE` ve `dgmgrl` ile broker yapılandırması.
 > [oraclebase/vagrant](https://github.com/oraclebase/vagrant) çalışması baz alınarak
 > hazırlanmıştır. Ayrıntı için [Kaynak ve teşekkür](#kaynak-ve-teşekkür) bölümüne bakın.
 
+> **Vagrant'sız Proxmox VE:** [`proxmox/`](proxmox/README.tr.md) aynı lab'ı doğrudan
+> Proxmox VM'leri olarak kurar (nested virtualization yok); bu betikler değişmeden çalışır.
+
 ---
 
 ## Kurulan ortam
@@ -78,7 +81,8 @@ ol9_19/
 ├── dns/                Vagrantfile + dnsmasq kurulumu
 ├── node1/              Vagrantfile + GI/DB kurulumu ve RAC veritabanını oluşturan betikler
 ├── node2/              Vagrantfile + yalnızca işletim sistemi ve oracle kullanıcısı hazırlığı
-└── standby/            Vagrantfile + DB kurulumu, RMAN duplicate, Data Guard broker
+├── standby/            Vagrantfile + DB kurulumu, RMAN duplicate, Data Guard broker
+└── proxmox/            aynı lab, Vagrant olmadan Proxmox VM'leri olarak (proxmox/README.tr.md)
 ```
 
 ---

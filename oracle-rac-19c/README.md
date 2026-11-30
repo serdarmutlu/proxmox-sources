@@ -16,6 +16,9 @@ DATABASE`, and a `dgmgrl` broker configuration.
 > [oraclebase/vagrant](https://github.com/oraclebase/vagrant) builds. See
 > [Credits](#credits) for details.
 
+> **Proxmox VE without Vagrant:** [`proxmox/`](proxmox/README.tr.md) builds the same lab
+> as plain Proxmox VMs (no nested virtualization), running these scripts unchanged.
+
 ---
 
 ## What gets built
@@ -75,7 +78,8 @@ ol9_19/
 ├── dns/                Vagrantfile + dnsmasq setup
 ├── node1/              Vagrantfile + the scripts that install GI, DB and create the RAC DB
 ├── node2/              Vagrantfile + OS/oracle-user preparation only
-└── standby/            Vagrantfile + DB install, RMAN duplicate, Data Guard broker
+├── standby/            Vagrantfile + DB install, RMAN duplicate, Data Guard broker
+└── proxmox/            same lab as Proxmox VMs, no Vagrant (see proxmox/README.tr.md)
 ```
 
 ---
