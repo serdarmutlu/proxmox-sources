@@ -107,9 +107,27 @@ Private interconnect IP'leri (`192.168.1.101/102`), hostname'ler, şifreler ve A
   kalırsa her açılışta `/etc/hosts` yeniden yazılır ve RAC kayıtları kaybolur. Ağ
   ayarları NetworkManager'da kalır.
 - `/vagrant*` symlink'leri ve `/vagrant_software` NFS mount'u oluşturulur.
+- Oracle rollerine `libxcrypt-compat` kurulur. 19c home'undaki perl `libcrypt.so.1`
+  ister; oraclebase box'ında bu paket hazır gelir, OL9 cloud imajında ise yoktur.
 - Kurulumdan önce disk kontrolü yapılır: beklenen her seri numarası tam olarak bir
   diskte bulunmalı (RAC node'larında `U01` ve beş ASM diski, standby'da `U01`) ve u01
   diski boş olmalı. Bulunan eşleşmeler log'a yazılır.
+
+## Bir rolün "kurulu" sayılması
+
+Vagrant dönemi script'leri bir adım başarısız olsa bile devam eder ve sonunda her
+zaman `Setup End` yazar. Bu yüzden bir rol ancak sonucu doğrulanınca `setup-done`
+olarak işaretlenir:
+
+| Rol | Kontrol |
+|---|---|
+| dns | `dnsmasq` çalışıyor |
+| node2 | `/u01` mount edilmiş ve `/dev/oracleasm/` altında 5 disk var |
+| node1 | `srvctl status database` iki instance'ı da çalışıyor gösteriyor |
+| standby | `v$database.database_role = PHYSICAL STANDBY` |
+
+Ayrıca bir rol başlatılmadan önce, ihtiyaç duyduğu zip dosyalarının host'ta olup
+olmadığına bakılır.
 
 ## Paylaşımlı diskler
 

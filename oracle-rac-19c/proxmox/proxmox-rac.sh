@@ -185,7 +185,8 @@ EOF
   for f in "$GRID_SOFTWARE" "$DB_SOFTWARE" "$OPATCH_FILE" "$PATCH_FILE"; do
     [ -f "$SOFTWARE_HOST_DIR/$f" ] || { warn "eksik: $SOFTWARE_HOST_DIR/$f"; missing=1; }
   done
-  [ $missing = 0 ] && log "Kurulum dosyaları tamam ($SOFTWARE_HOST_DIR)."
+  if [ $missing = 0 ]; then log "Kurulum dosyaları tamam ($SOFTWARE_HOST_DIR)."
+  else warn "Eksik dosyalar tamamlanmadan node1/node2/standby için 'provision' başlamaz. Farklı bir RU kullanıyorsanız config/install.env içindeki blok ona göre seçilmeli."; fi
 
   if [ "$SOFTWARE_MODE" = nfs ]; then
     dpkg -s nfs-kernel-server >/dev/null 2>&1 || apt-get install -y nfs-kernel-server
@@ -365,6 +366,13 @@ ln -sfn /opt/ol9_19/shared_scripts /vagrant_scripts
 ln -sfn /opt/ol9_19/${r}           /vagrant
 mkdir -p /vagrant_software
 EOF
+  if [ "$r" != dns ]; then
+    cat <<'EOF'
+# The 19c home's perl needs libcrypt.so.1. The oraclebase Vagrant box ships it;
+# the OL9 cloud image does not, and oracle-database-preinstall-19c does not pull it.
+rpm -q libxcrypt-compat >/dev/null || dnf install -y -q libxcrypt-compat
+EOF
+  fi
   if [ "$r" != dns ] && [ "$SOFTWARE_MODE" = nfs ]; then
     cat <<EOF
 rpm -q nfs-utils >/dev/null || dnf install -y -q nfs-utils
@@ -406,6 +414,32 @@ push_software() {   # copy mode only
 
 remote_marker() { rssh "$1" "test -f /var/lib/ol9_19/$2" 2>/dev/null; }
 
+# The Vagrant-era scripts carry on after a failed step and always print
+# "Setup End", so a role only counts as done when its result can be seen.
+check_software_on_host() {
+  local r=$1 f miss=""
+  for f in $(role_soft "$r"); do [ -f "$SOFTWARE_HOST_DIR/$f" ] || miss="$miss $f"; done
+  [ -z "$miss" ] || die "$r için kurulum dosyaları eksik ($SOFTWARE_HOST_DIR):$miss"
+}
+
+postcheck_role() {
+  local r=$1 ip=$2 out=""
+  case $r in
+    dns)
+      rssh "$ip" "systemctl is-active -q dnsmasq" ;;
+    node2)
+      rssh "$ip" "mountpoint -q /u01 && [ \$(ls /dev/oracleasm/ 2>/dev/null | wc -l) -eq 5 ]" ;;
+    node1)
+      out=$(rssh "$ip" "sudo su - oracle -c '. ~/scripts/setEnv.sh; srvctl status database -d ${ORACLE_UNQNAME}'" 2>&1) || true
+      echo "$out"
+      [ "$(grep -c "is running" <<<"$out")" = 2 ] ;;
+    standby)
+      out=$(rssh "$ip" "sudo su - oracle -c '. ~/scripts/setEnv.sh; echo \"select database_role from v\\\$database;\" | sqlplus -S / as sysdba'" 2>&1) || true
+      echo "$out"
+      grep -q "PHYSICAL STANDBY" <<<"$out" ;;
+  esac
+}
+
 provision_role() {
   local r=$1 id ip logf
   id=$(role_id "$r"); ip=$(role_ip "$r"); logf="$LOG_DIR/$r.log"
@@ -421,6 +455,8 @@ provision_role() {
     node2)   remote_marker "$LAB_DNS_IP" setup-done || die "Önce dns kurulmalı." ;;
     standby) remote_marker "$LAB_NODE1_IP" setup-done || die "Önce node1 (RAC) kurulmalı." ;;
   esac
+
+  [ "$r" != dns ] && check_software_on_host "$r"
 
   # Like "vagrant up": boot each VM only when it is its turn. node1 must boot
   # after node2 has partitioned the shared disks, otherwise node1's kernel does not
@@ -455,11 +491,12 @@ provision_role() {
   log "$r: Vagrant provisioning başlıyor (log: $logf)"
   rssh "$ip" "sudo touch /var/lib/ol9_19/setup-started"
   rssh "$ip" "sh /vagrant/scripts/setup.sh" 2>&1 | tee "$logf" || true
-  if grep -q "Setup End" "$logf"; then
+  log "$r: sonuç kontrol ediliyor"
+  if grep -q "Setup End" "$logf" && postcheck_role "$r" "$ip"; then
     rssh "$ip" "sudo touch /var/lib/ol9_19/setup-done"
     log "$r tamamlandı."
   else
-    die "$r: 'Setup End' görülmedi; $logf dosyasını inceleyin."
+    die "$r: kurulum tamamlanmadı (sonuç kontrolü başarısız); $logf dosyasında ilk hatayı arayın."
   fi
 }
 
