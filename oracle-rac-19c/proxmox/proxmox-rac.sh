@@ -6,9 +6,10 @@
 # ../dns ../node1 ../node2 ../standby ../shared_scripts run UNCHANGED. The script
 # rebuilds the environment the Vagrant boxes gave them:
 #   /vagrant_config, /vagrant_scripts, /vagrant, /vagrant_software, a "vagrant"
-#   user, root password login, sda=root / sdb=u01 / sdc..sdg=shared ASM disks.
-# The only edits are applied to a copy at push time (install.env public IP plan
-# and NIC detection, dnsmasq interface name). Details in README.tr.md.
+#   user, root password login, a /u01 disk and five shared ASM disks.
+# The only edits are applied to a copy at push time: install.env public IP plan
+# and NIC detection, dnsmasq interface name, and overrides/ (disks found by
+# serial number instead of sdX order). Details in README.tr.md.
 #
 # Run on the Proxmox host as root. LAB_ENV selects the environment file
 # (minipc -> lab.env.minipc, cloud -> lab.env.cloud, or a path):
@@ -50,7 +51,6 @@ SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/n
           -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=60 -o ServerAliveCountMax=10)
 
 ASM_SLOTS=(2 3 4 5 6)
-ASM_DEVS=(sdc sdd sde sdf sdg)
 ASM_SERIALS=(ASMCRS1 ASMCRS2 ASMCRS3 ASMDATA1 ASMRECO1)
 ROLES_ORDER=(dns node2 node1 standby)       # same order as the Vagrant README
 
@@ -185,7 +185,8 @@ EOF
   for f in "$GRID_SOFTWARE" "$DB_SOFTWARE" "$OPATCH_FILE" "$PATCH_FILE"; do
     [ -f "$SOFTWARE_HOST_DIR/$f" ] || { warn "eksik: $SOFTWARE_HOST_DIR/$f"; missing=1; }
   done
-  [ $missing = 0 ] && log "Kurulum dosyaları tamam ($SOFTWARE_HOST_DIR)."
+  if [ $missing = 0 ]; then log "Kurulum dosyaları tamam ($SOFTWARE_HOST_DIR)."
+  else warn "Eksik dosyalar tamamlanmadan node1/node2/standby için 'provision' başlamaz. Farklı bir RU kullanıyorsanız config/install.env içindeki blok ona göre seçilmeli."; fi
 
   if [ "$SOFTWARE_MODE" = nfs ]; then
     dpkg -s nfs-kernel-server >/dev/null 2>&1 || apt-get install -y nfs-kernel-server
@@ -238,6 +239,17 @@ create_shared_disks() {
   log "ASM diskleri oluşturuldu (sahip VM $SHARED_OWNER_ID)."
 }
 
+# VMs created by the first version had no serial on the /u01 disk; add it.
+ensure_u01_serial() {
+  local id=$1 cur
+  cur=$(qm config "$id" | sed -n 's/^scsi1: //p')
+  [ -n "$cur" ] || return 0
+  case $cur in *serial=*) return 0 ;; esac
+  qm status "$id" | grep -q running && die "VM $id çalışıyor; u01 diskine seri numarası eklemek için önce kapatın: qm stop $id"
+  qm set "$id" --scsi1 "${cur},serial=U01" >/dev/null
+  log "VM $id: u01 diskine serial=U01 eklendi."
+}
+
 shared_vol() {   # volume id of shared slot N on the owner VM
   qm config "$SHARED_OWNER_ID" | sed -n "s/^scsi$1: \([^,]*\),.*/\1/p"
 }
@@ -247,7 +259,11 @@ create_vm() {
   id=$(role_id "$r"); name=$(role_host "$r"); ip=$(role_ip "$r")
   mem=$(role_mem "$r"); cores=$(role_cores "$r"); u01=$(role_u01 "$r"); priv=$(role_priv "$r")
 
-  if vm_exists "$id"; then log "$name ($id) zaten var, atlanıyor."; return; fi
+  if vm_exists "$id"; then
+    log "$name ($id) zaten var, atlanıyor."
+    if [ -n "$u01" ]; then ensure_u01_serial "$id"; fi
+    return 0
+  fi
   log "$name ($id) oluşturuluyor: $ip"
   qm clone "$TEMPLATE_ID" "$id" --name "$name" --full 1 --storage "$STORAGE" >/dev/null
   qm set "$id" --memory "$mem" --balloon 0 --cores "$cores" --cpu host --onboot 0 \
@@ -256,14 +272,14 @@ create_vm() {
     --ipconfig0 "ip=${ip}/${PUBLIC_PREFIX},gw=${PUBLIC_GW}" >/dev/null
   qm set "$id" --ciupgrade 0 >/dev/null 2>&1 || true      # PVE >= 8.1
 
-  # sdb = /u01 (prepare_u01_disk.sh formats /dev/sdb)
-  [ -n "$u01" ] && qm set "$id" --scsi1 "${STORAGE}:${u01},discard=on" >/dev/null
+  # /u01 disk. The guest finds it by serial (overrides/shared_scripts), not as sdb.
+  [ -n "$u01" ] && qm set "$id" --scsi1 "${STORAGE}:${u01},discard=on,serial=U01" >/dev/null
 
   if is_rac "$r"; then
     qm set "$id" --net1 "virtio,bridge=${PRIVATE_BRIDGE},mtu=${PRIVATE_MTU}" \
                  --ipconfig1 "ip=${priv}/24" >/dev/null
-    # sdc..sdg = shared ASM disks. One virtio-scsi-pci controller, targets 0..6,
-    # so device names come out in slot order on both nodes.
+    # Shared ASM disks. sdX names are NOT stable (async SCSI probing), so every
+    # disk carries a fixed serial and the guest scripts resolve them by serial.
     local i slot vol spec
     for i in "${!ASM_SLOTS[@]}"; do
       slot=${ASM_SLOTS[$i]}; vol=$(shared_vol "$slot")
@@ -313,6 +329,9 @@ export NET_DEVICE1=\$(_ol9_dev_for_subnet ${LAB_PUBLIC_SUBNET}/${PUBLIC_PREFIX})
 export NET_DEVICE2=\$(_ol9_dev_for_subnet \${PRIVATE_SUBNET}/24)
 EOF
 
+  # Serial-based disk handling (prepare_u01_disk.sh, configure_shared_disks.sh).
+  cp -a "$SCRIPT_DIR/overrides/." "$STAGE/"
+
   # dnsmasq listens on a hard-coded eth1; use the detected public interface.
   sed -i 's/interface=eth1|g/interface=${NET_DEVICE1}|g/' "$STAGE/dns/scripts/dnsmasq_setup.sh"
   grep -q 'interface=${NET_DEVICE1}' "$STAGE/dns/scripts/dnsmasq_setup.sh" \
@@ -347,6 +366,17 @@ ln -sfn /opt/ol9_19/shared_scripts /vagrant_scripts
 ln -sfn /opt/ol9_19/${r}           /vagrant
 mkdir -p /vagrant_software
 EOF
+  if [ "$r" != dns ]; then
+    cat <<'EOF'
+# Packages the oraclebase Vagrant box ships but the OL9 cloud image lacks:
+# - libxcrypt-compat: libcrypt.so.1 for the perl inside the 19c home
+# - perl (full core modules): the OJVM patch's javavm_refresh make target runs
+#   javavm/install/update_javavm_binaries.pl with /usr/bin/perl and needs
+#   File::Copy, which the minimal perl-interpreter pulled in by
+#   oracle-database-preinstall-19c does not include.
+rpm -q libxcrypt-compat perl >/dev/null || dnf install -y -q libxcrypt-compat perl
+EOF
+  fi
   if [ "$r" != dns ] && [ "$SOFTWARE_MODE" = nfs ]; then
     cat <<EOF
 rpm -q nfs-utils >/dev/null || dnf install -y -q nfs-utils
@@ -357,20 +387,18 @@ EOF
   fi
 }
 
-verify_disks() {   # same layout on both RAC nodes, else the udev rules would mismatch
-  local r=$1 ip=$2 pairs=""
-  if is_rac "$r"; then
-    local i; for i in "${!ASM_DEVS[@]}"; do pairs="$pairs ${ASM_DEVS[$i]}:${ASM_SERIALS[$i]}"; done
-  fi
+verify_disks() {   # every expected serial present exactly once; /u01 disk still empty
+  local r=$1 ip=$2 serials="U01"
+  is_rac "$r" && serials="$serials ${ASM_SERIALS[*]}"
   rssh "$ip" "bash -s" <<EOF
 set -e
-[ -b /dev/sdb ] || { echo "/dev/sdb (u01) yok"; exit 1; }
-[ "\$(lsblk -no NAME /dev/sdb | wc -l)" = 1 ] || { echo "/dev/sdb boş değil (bölüm var)"; exit 1; }
-for p in $pairs; do
-  d=\${p%%:*}; e=\${p##*:}
-  s=\$(lsblk -dno SERIAL /dev/\$d 2>/dev/null | tr -d ' ')
-  case "\$s" in *"\$e") ;; *) echo "/dev/\$d seri=\$s, beklenen=\$e"; exit 1;; esac
+. /vagrant_scripts/disk_by_serial.sh
+for s in $serials; do
+  d=\$(disk_by_serial \$s)
+  echo "  \$s -> \$d"
 done
+u=\$(disk_by_serial U01)
+[ "\$(lsblk -no NAME \$u | wc -l)" = 1 ] || { echo "\$u (u01) boş değil (bölüm var)"; exit 1; }
 EOF
 }
 
@@ -390,6 +418,32 @@ push_software() {   # copy mode only
 
 remote_marker() { rssh "$1" "test -f /var/lib/ol9_19/$2" 2>/dev/null; }
 
+# The Vagrant-era scripts carry on after a failed step and always print
+# "Setup End", so a role only counts as done when its result can be seen.
+check_software_on_host() {
+  local r=$1 f miss=""
+  for f in $(role_soft "$r"); do [ -f "$SOFTWARE_HOST_DIR/$f" ] || miss="$miss $f"; done
+  [ -z "$miss" ] || die "$r için kurulum dosyaları eksik ($SOFTWARE_HOST_DIR):$miss"
+}
+
+postcheck_role() {
+  local r=$1 ip=$2 out=""
+  case $r in
+    dns)
+      rssh "$ip" "systemctl is-active -q dnsmasq" ;;
+    node2)
+      rssh "$ip" "mountpoint -q /u01 && [ \$(ls /dev/oracleasm/ 2>/dev/null | wc -l) -eq 5 ]" ;;
+    node1)
+      out=$(rssh "$ip" "sudo su - oracle -c '. ~/scripts/setEnv.sh; srvctl status database -d ${ORACLE_UNQNAME}'" 2>&1) || true
+      echo "$out"
+      [ "$(grep -c "is running" <<<"$out")" = 2 ] ;;
+    standby)
+      out=$(rssh "$ip" "sudo su - oracle -c '. ~/scripts/setEnv.sh; echo \"select database_role from v\\\$database;\" | sqlplus -S / as sysdba'" 2>&1) || true
+      echo "$out"
+      grep -q "PHYSICAL STANDBY" <<<"$out" ;;
+  esac
+}
+
 provision_role() {
   local r=$1 id ip logf
   id=$(role_id "$r"); ip=$(role_ip "$r"); logf="$LOG_DIR/$r.log"
@@ -405,6 +459,8 @@ provision_role() {
     node2)   remote_marker "$LAB_DNS_IP" setup-done || die "Önce dns kurulmalı." ;;
     standby) remote_marker "$LAB_NODE1_IP" setup-done || die "Önce node1 (RAC) kurulmalı." ;;
   esac
+
+  [ "$r" != dns ] && check_software_on_host "$r"
 
   # Like "vagrant up": boot each VM only when it is its turn. node1 must boot
   # after node2 has partitioned the shared disks, otherwise node1's kernel does not
@@ -432,17 +488,19 @@ provision_role() {
 
   if [ "$r" != dns ]; then
     log "$r: disk düzeni kontrol ediliyor"
-    verify_disks "$r" "$ip" || die "$r: disk düzeni beklenenden farklı; kurulum başlatılmadı."
+    verify_disks "$r" "$ip" \
+      || die "$r: diskler seri numarasıyla bulunamadı; kurulum başlatılmadı. İlk sürümle oluşturulan VM'lerde: qm stop $id; LAB_ENV=$LAB_ENV $0 create"
   fi
 
   log "$r: Vagrant provisioning başlıyor (log: $logf)"
   rssh "$ip" "sudo touch /var/lib/ol9_19/setup-started"
   rssh "$ip" "sh /vagrant/scripts/setup.sh" 2>&1 | tee "$logf" || true
-  if grep -q "Setup End" "$logf"; then
+  log "$r: sonuç kontrol ediliyor"
+  if grep -q "Setup End" "$logf" && postcheck_role "$r" "$ip"; then
     rssh "$ip" "sudo touch /var/lib/ol9_19/setup-done"
     log "$r tamamlandı."
   else
-    die "$r: 'Setup End' görülmedi; $logf dosyasını inceleyin."
+    die "$r: kurulum tamamlanmadı (sonuç kontrolü başarısız); $logf dosyasında ilk hatayı arayın."
   fi
 }
 

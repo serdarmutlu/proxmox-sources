@@ -75,7 +75,7 @@ Roller tek tek de çalıştırılabilir: `./proxmox-rac.sh provision node2`. Log
 bridge'lere dokunmaz. Bu adımı elle yapmak isterseniz parametre
 olmadan çalıştırın; script eklenecek bloğu ekrana yazar.
 
-## Kopyalama sırasında yapılan iki değişiklik
+## Kopyalama sırasında yapılan değişiklikler
 
 Repo dosyalarına dokunulmaz. Değişiklikler yalnızca VM'lere gönderilen kopyaya uygulanır:
 
@@ -84,6 +84,16 @@ Repo dosyalarına dokunulmaz. Değişiklikler yalnızca VM'lere gönderilen kopy
    VM'lerde NAT NIC'i olmadığı için `NET_DEVICE1/2` arayüzün bağlı olduğu subnet'e göre
    bulunur. Böylece `ens18` ya da `eth0` gibi isimlendirme farkları önemsizleşir.
 2. **`dns/scripts/dnsmasq_setup.sh`:** sabit `interface=eth1` yerine `${NET_DEVICE1}`.
+3. **`overrides/shared_scripts/`** kopyanın üzerine yazılır:
+   `prepare_u01_disk.sh` ve `configure_shared_disks.sh` diskleri `/dev/sdb` ve
+   `/dev/sdc..sdg` adlarıyla değil, Proxmox'ta verilen seri numaralarıyla bulur
+   (`U01`, `ASMCRS1..3`, `ASMDATA1`, `ASMRECO1`; yardımcı fonksiyon `disk_by_serial.sh`).
+   Sonuç aynıdır: `/u01` ve `/dev/oracleasm/asm-*` udev symlink'leri.
+
+   Bunun nedeni Proxmox'ta sdX adlarının sabit olmamasıdır. Kernel SCSI diskleri
+   asenkron tarar; tek bir controller ve sabit slot kullanılsa bile `/dev/sdc` örneğin
+   ASMDATA1 olabilir. Bu sıra node'dan node'a ve açılıştan açılışa değişebilir.
+   VirtualBox'ın SATA controller'ı ise sırayı korur.
 
 Private interconnect IP'leri (`192.168.1.101/102`), hostname'ler, şifreler ve ASM düzeni
 `install.env`'den olduğu gibi gelir.
@@ -97,11 +107,32 @@ Private interconnect IP'leri (`192.168.1.101/102`), hostname'ler, şifreler ve A
   kalırsa her açılışta `/etc/hosts` yeniden yazılır ve RAC kayıtları kaybolur. Ağ
   ayarları NetworkManager'da kalır.
 - `/vagrant*` symlink'leri ve `/vagrant_software` NFS mount'u oluşturulur.
-- RAC node'larında disk düzeni kontrol edilir: `sdb` boş u01 diski olmalı, `sdc..sdg`
-  de seri numaraları `ASMCRS1..3`, `ASMDATA1`, `ASMRECO1` olan diskler olmalı.
-  `configure_shared_disks.sh`, udev kurallarını her node'da `sdc..sdg` sırasına göre
-  ayrı ayrı ürettiği için iki node'da bu sıra aynı olmalı. Tek bir `virtio-scsi-pci`
-  controller ve sabit slot'lar bunu garanti eder; kontrol yine de kurulumdan önce yapılır.
+- Oracle rollerine oraclebase box'ında hazır gelen ama OL9 cloud imajında olmayan iki
+  paket kurulur:
+  - `libxcrypt-compat`: 19c home'undaki perl `libcrypt.so.1` ister.
+  - `perl` (tüm core modülleriyle): OJVM yamasının `javavm_refresh` make hedefi
+    `update_javavm_binaries.pl` script'ini `/usr/bin/perl` ile çalıştırır ve `File::Copy`
+    modülüne ihtiyaç duyar. Bu modül eksikse `Re-link fails on target "javavm_refresh"`
+    hatası alınır.
+- Kurulumdan önce disk kontrolü yapılır: beklenen her seri numarası tam olarak bir
+  diskte bulunmalı (RAC node'larında `U01` ve beş ASM diski, standby'da `U01`) ve u01
+  diski boş olmalı. Bulunan eşleşmeler log'a yazılır.
+
+## Bir rolün "kurulu" sayılması
+
+Vagrant dönemi script'leri bir adım başarısız olsa bile devam eder ve sonunda her
+zaman `Setup End` yazar. Bu yüzden bir rol ancak sonucu doğrulanınca `setup-done`
+olarak işaretlenir:
+
+| Rol | Kontrol |
+|---|---|
+| dns | `dnsmasq` çalışıyor |
+| node2 | `/u01` mount edilmiş ve `/dev/oracleasm/` altında 5 disk var |
+| node1 | `srvctl status database` iki instance'ı da çalışıyor gösteriyor |
+| standby | `v$database.database_role = PHYSICAL STANDBY` |
+
+Ayrıca bir rol başlatılmadan önce, ihtiyaç duyduğu zip dosyalarının host'ta olup
+olmadığına bakılır.
 
 ## Paylaşımlı diskler
 
