@@ -134,6 +134,35 @@ olarak işaretlenir:
 Ayrıca bir rol başlatılmadan önce, ihtiyaç duyduğu zip dosyalarının host'ta olup
 olmadığına bakılır.
 
+## HugePages
+
+`provision all` son adımda (`HUGEPAGES=yes` ise) SGA'ları HugePages'e taşır. Aynı
+işlem kurulu bir lab'da tek başına da çalıştırılabilir:
+
+```bash
+./proxmox-rac.sh hugepages
+```
+
+1. Her RAC node'unda ve standby'da `overrides/shared_scripts/configure_hugepages.sh`
+   çalışan instance'ların (ASM ve DB) SysV shared memory segmentlerini toplar. Bu,
+   MOS 401749.1'deki `hugepages_settings.sh` ile aynı yöntemdir. Sonuç küçük bir
+   payla `/etc/sysctl.d/97-oracle-hugepages.conf` dosyasına `vm.nr_hugepages` olarak
+   yazılır.
+2. Transparent HugePages açıksa `transparent_hugepage=never` kernel parametresi eklenir.
+   `oracle` kullanıcısının memlock limitinin havuzu karşıladığı kontrol edilir.
+3. RAC veritabanında ve standby'da `use_large_pages=ONLY` spfile'a yazılır. Böylece
+   havuz yetmezse instance normal sayfalarla sessizce açılmaz, hata verir.
+4. VM'ler sırayla yeniden başlatılır: önce node2, iki instance da yeniden çalışınca
+   node1, en son standby. Havuz açılışta ayrıldığı için parçalanma sorunu olmaz. RAC
+   veritabanı bu süreçte hep en az bir instance'la açık kalır. Bekleme süresi doluncaya
+   kadar instance ayağa kalkmazsa script durur.
+
+Sonunda her node için `HugePages total/free/rsvd`, THP durumu ve `use_large_pages`
+değeri yazdırılır. `status` çıktısında da `hugepages` olarak görünür.
+
+SGA boyutu değişirse (`sga_target`, `-totalMemory` ya da bellek eklenmesi) komutu
+yeniden çalıştırın. Instance'lar açıkken segmentleri tekrar ölçer ve havuzu günceller.
+
 ## Paylaşımlı diskler
 
 - Diskler `SHARED_OWNER_ID` (1900) VM'ine aittir. Bu VM'de `protection=1` vardır ve

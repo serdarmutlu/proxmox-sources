@@ -9,7 +9,7 @@
 #   user, root password login, a /u01 disk and five shared ASM disks.
 # The only edits are applied to a copy at push time: install.env public IP plan
 # and NIC detection, dnsmasq interface name, and overrides/ (disks found by
-# serial number instead of sdX order). Details in README.tr.md.
+# serial number instead of sdX order; HugePages sizing). Details in README.tr.md.
 #
 # Run on the Proxmox host as root. LAB_ENV selects the environment file
 # (minipc -> lab.env.minipc, cloud -> lab.env.cloud, or a path):
@@ -17,6 +17,7 @@
 #   LAB_ENV=minipc ./proxmox-rac.sh template
 #   LAB_ENV=minipc ./proxmox-rac.sh create
 #   LAB_ENV=minipc ./proxmox-rac.sh provision [all|dns|node2|node1|standby]
+#   LAB_ENV=minipc ./proxmox-rac.sh hugepages      (also run by "provision all")
 #   LAB_ENV=minipc ./proxmox-rac.sh status
 #   LAB_ENV=minipc ./proxmox-rac.sh destroy [--all]
 # =============================================================================
@@ -511,6 +512,7 @@ cmd_provision() {
   local target=${1:-all} r
   if [ "$target" = all ]; then
     for r in "${ROLES_ORDER[@]}"; do provision_role "$r"; done
+    if [ "${HUGEPAGES:-yes}" = yes ]; then hugepages_run; fi
     cmd_status
   else
     provision_role "$target"
@@ -518,6 +520,86 @@ cmd_provision() {
 }
 
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# HugePages: size vm.nr_hugepages from the SGAs of the running instances, set
+# use_large_pages=ONLY, then reboot node by node so the pool is allocated at
+# boot (no fragmentation) and CRS / oracle-standby.service bring everything
+# back on huge pages. RAC stays available: node2 first, node1 only after both
+# instances are running again.
+boot_id() { rssh "$1" "cat /proc/sys/kernel/random/boot_id" 2>/dev/null; }
+
+reboot_vm() {   # returns only once the VM is back with a NEW boot id
+  local r=$1 ip old new n=0; ip=$(role_ip "$r")
+  old=$(boot_id "$ip"); [ -n "$old" ] || die "$r: SSH yok, yeniden başlatılamadı."
+  log "$r yeniden başlatılıyor"
+  rssh "$ip" "sudo sh -c 'nohup sh -c \"sleep 2; systemctl reboot\" >/dev/null 2>&1 &'" || true
+  while :; do
+    sleep 5; n=$((n+1)); [ $n -gt 120 ] && die "$r: 10 dakikada yeniden açılmadı."
+    new=$(boot_id "$ip") || true
+    [ -n "$new" ] && [ "$new" != "$old" ] && break
+  done
+}
+
+wait_postcheck() {   # role, timeout in minutes
+  local r=$1 mins=$2 ip n=0; ip=$(role_ip "$r")
+  log "$r: servislerin açılması bekleniyor (en fazla $mins dk)"
+  until postcheck_role "$r" "$ip" >/dev/null 2>&1; do
+    n=$((n+1)); [ $n -gt $((mins*2)) ] && { postcheck_role "$r" "$ip" || true; die "$r: $mins dakikada açılmadı."; }
+    sleep 30
+  done
+  postcheck_role "$r" "$ip"
+}
+
+hp_report() {   # prints HugePages state and the instance's use_large_pages
+  local r=$1 ip sid; ip=$(role_ip "$r")
+  case $r in node1) sid=$NODE1_ORACLE_SID;; node2) sid=$NODE2_ORACLE_SID;; standby) sid=$STANDBY_ORACLE_SID;; esac
+  rssh "$ip" "sudo bash -s" <<EOF
+awk '/^HugePages_(Total|Free|Rsvd):/ {v[\$1]=\$2} END {printf "  HugePages: total=%d free=%d rsvd=%d -> kullanımda=%d\n", v["HugePages_Total:"], v["HugePages_Free:"], v["HugePages_Rsvd:"], v["HugePages_Total:"]-v["HugePages_Free:"]+v["HugePages_Rsvd:"]}' /proc/meminfo
+echo "  THP: \$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+su - oracle -c "export ORACLE_SID=${sid}; echo show parameter use_large_pages | sqlplus -S / as sysdba" | awk '\$1 == "use_large_pages" {print "  use_large_pages=" \$NF}'
+EOF
+}
+
+hugepages_run() {
+  remote_marker "$LAB_NODE1_IP" setup-done || die "RAC kurulu değil; önce provision."
+  local r ip
+  for r in node2 node1 standby; do
+    ip=$(role_ip "$r")
+    [ "$r" = standby ] && ! remote_marker "$ip" setup-done && { warn "standby kurulu değil, atlanıyor."; continue; }
+    # Scripts on the VM may predate this feature: push the current stage.
+    tar -C "$STAGE" -cf - . | rssh "$ip" "sudo tar -C /opt/ol9_19 -xf - && sudo chmod -R a+rX /opt/ol9_19"
+  done
+
+  log "HugePages: RAC node'larında boyutlandırma"
+  rssh "$LAB_NODE2_IP" "sudo sh /vagrant_scripts/configure_hugepages.sh rac" 2>&1 | tee -a "$LOG_DIR/hugepages.log"
+  rssh "$LAB_NODE1_IP" "sudo sh /vagrant_scripts/configure_hugepages.sh rac set-param" 2>&1 | tee -a "$LOG_DIR/hugepages.log"
+  for r in node2 node1; do
+    reboot_vm "$r"
+    wait_postcheck node1 25
+    hp_report "$r"
+  done
+
+  if remote_marker "$LAB_STANDBY_IP" setup-done; then
+    log "HugePages: standby"
+    rssh "$LAB_STANDBY_IP" "sudo sh /vagrant_scripts/configure_hugepages.sh standby set-param" 2>&1 | tee -a "$LOG_DIR/hugepages.log"
+    reboot_vm standby
+    wait_postcheck standby 15
+    hp_report standby
+  fi
+
+  for r in node1 node2 standby; do
+    ip=$(role_ip "$r"); remote_marker "$ip" setup-done && rssh "$ip" "sudo touch /var/lib/ol9_19/hugepages-done"
+  done
+  log "HugePages tamamlandı."
+}
+
+cmd_hugepages() {
+  require_host; check_env_matches_host
+  mkdir -p "$LOG_DIR"
+  build_stage; trap 'rm -rf "$STAGE"' EXIT
+  hugepages_run
+}
+
 cmd_status() {
   local r id ip st
   check_env_matches_host
@@ -526,7 +608,9 @@ cmd_status() {
     id=$(role_id "$r"); ip=$(role_ip "$r")
     st=$(qm status "$id" 2>/dev/null | awk '{print $2}'); st=${st:-yok}
     if [ "$st" = running ]; then
-      if remote_marker "$ip" setup-done; then st="$st, kurulu"; elif remote_marker "$ip" setup-started; then st="$st, kurulum yarım/sürüyor"; fi
+      if remote_marker "$ip" setup-done; then st="$st, kurulu"
+        if remote_marker "$ip" hugepages-done; then st="$st, hugepages"; fi
+      elif remote_marker "$ip" setup-started; then st="$st, kurulum yarım/sürüyor"; fi
     fi
     printf '%-8s %-6s %-14s %-16s %s\n' "$r" "$id" "$(role_host "$r")" "$ip" "$st"
   done
@@ -564,7 +648,8 @@ case "${1:-}" in
   template)  cmd_template ;;
   create)    cmd_create ;;
   provision) shift; cmd_provision "$@" ;;
+  hugepages) cmd_hugepages ;;
   status)    cmd_status ;;
   destroy)   shift; cmd_destroy "$@" ;;
-  *) sed -n '2,23p' "$0"; exit 1 ;;
+  *) sed -n '2,24p' "$0"; exit 1 ;;
 esac
