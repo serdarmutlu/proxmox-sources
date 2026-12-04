@@ -1,0 +1,85 @@
+# PostgreSQL 17 streaming replication lab - Proxmox VE (nested virtualization yok)
+# 1 primary + 1 hot standby; her biri ayri KVM guest.
+#
+# lab.py Proxmox host'unda root olarak calisir: qm ile VM'leri olusturur, ssh ile provision eder.
+# Sifrelerde tirnak, $ ve \ kullanmayin. Surum numaralarini tirnak icinde yazin.
+
+cluster_name: pgrepl
+timezone: Europe/Istanbul
+tag: pg-lab                 # lab VM'lerine eklenen Proxmox etiketi. destroy sadece bu etiketli VM'leri siler.
+
+proxmox:
+  # VM diski tutabilen storage'lari gormek icin: pvesm status --content images
+  # lab.py bunu kontrol eder; isim yanlissa mevcut storage'lari listeleyip durur.
+  #   lvmthin / zfspool : full_clone: false (linked clone)
+  #   dir (or. "local") : full_clone: false (diskler otomatik qcow2 olur) ya da true
+  #   lvm (thin degil)  : full_clone: true
+  storage: local-lvm        # VM diskleri ve cloud-init diski (ZFS kullaniyorsaniz: local-zfs)
+  bridge: vmbr1
+  full_clone: false         # yukaridaki tabloya bakin
+  template:
+    # MySQL lab'iyla ayni template'i kullanmak isterseniz: vmid 9049, name rocky9-mysql-lab-tpl
+    # (ve image_dir: /var/lib/vz/template/mysql-lab). O zaman ./lab.py template adimina gerek kalmaz.
+    vmid: 9019
+    name: rocky9-pg-lab-tpl
+    image_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+    checksum_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2.CHECKSUM
+    image_dir: /var/lib/vz/template/pg-lab
+
+guest:
+  user: rocky               # cloud-init kullanicisi (sudo NOPASSWD)
+  # Proxmox konsolundan (Console -> xterm.js) giris icin sifre. Bos: sifre yok, sadece ssh anahtari.
+  # ssh yine sadece anahtarla calisir. Mevcut VM'lere uygulamak icin: ./lab.py access
+  # ":" karakteri kullanmayin.
+  password: ""
+  # lab.py kendi anahtarini .lab/id_ed25519 olarak uretir ve VM'lere ekler.
+  # Mac'ten (Tailscale uzerinden) dogrudan ssh icin kendi public key'lerinizi ekleyin:
+  extra_ssh_keys: []
+  #  - ssh-ed25519 AAAA... serdar@mbp
+
+network:
+  cidr: 172.20.20.0/24      # replikasyon baglantisi (pg_hba replication) bu agdan kabul edilir
+  gateway: 172.20.20.1
+  nameservers: [1.1.1.1, 8.8.8.8]
+  # PostgreSQL portu (pg_hba "all") ve node_exporter bu kaynaklardan acilir.
+  # Tailscale subnet router SNAT yapiyorsa (varsayilan) Mac'ten gelen trafik bu agdan gorunur.
+  # --snat-subnet-routes=false kullaniyorsaniz 100.64.0.0/10 ekleyin.
+  allow_from: [172.20.20.0/24]
+
+postgres:
+  version: 17
+  port: 5432
+  password: postgres123          # superuser 'postgres' (allow_from kaynaklarindan uzaktan erisim)
+
+replication:
+  user: replicator
+  password: repl123
+  slot: standby_slot             # physical replication slot, primary'de olusturulur
+  standby_app_name: standby1     # pg_stat_replication'da gorunen application_name
+  synchronous: false             # true => synchronous_standby_names = FIRST 1 (standby1)
+
+app:
+  db: appdb
+  user: appuser
+  password: app123
+
+monitoring:
+  node_exporter:
+    enabled: true
+    version: "1.12.1"
+    port: 9100                   # sadece allow_from kaynaklarindan erisilir (firewalld rich rule)
+  scrape_interval: 15s           # up/provision/scrape .generated/prometheus-scrape.yml uretir
+
+extensions:
+  # system_stats_<pg surumu> RPM'i (PGDG) iki node'a da kurulur. CREATE EXTENSION elle yapilir.
+  system_stats: true
+
+nodes:
+  defaults:
+    cores: 2
+    memory: 2048            # MB. Ballooning kapali; bu bellek VM'e sabit ayrilir.
+    root_disk: 20G          # cloud imaji 10G gelir, ilk acilista bu boyuta buyutulur
+    data_disk: 20G          # /var/lib/pgsql/<surum> icin ayri disk (XFS). Bos birakilirsa root diskte kalir.
+  list:
+    - { name: pg-primary, role: primary, vmid: 9011, ip: 172.20.20.11 }
+    - { name: pg-standby, role: standby, vmid: 9012, ip: 172.20.20.12 }

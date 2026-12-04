@@ -1,0 +1,97 @@
+# MySQL 8.4 LTS InnoDB Cluster lab - Proxmox VE (nested virtualization yok)
+# 3 x MySQL (Group Replication, single-primary) + 1 x MySQL Router; her biri ayri KVM guest.
+#
+# lab.py Proxmox host'unda root olarak calisir: qm ile VM'leri olusturur, ssh ile provision eder.
+# Sifrelerde $ ` " \ ' karakterlerini kullanmayin (shell ve SQL icinde tirnaklaniyor).
+# Surum numaralarini tirnak icinde yazin ("1.10" gibi degerler YAML'da sayiya donusmesin).
+
+timezone: Europe/Istanbul
+tag: mysql-lab              # lab VM'lerine eklenen Proxmox etiketi. destroy sadece bu etiketli VM'leri siler.
+
+proxmox:
+  # VM diski tutabilen storage'lari gormek icin: pvesm status --content images
+  # lab.py bunu kontrol eder; isim yanlissa mevcut storage'lari listeleyip durur.
+  #   lvmthin / zfspool : full_clone: false (linked clone)
+  #   dir (or. "local") : full_clone: false (diskler otomatik qcow2 olur) ya da true
+  #   lvm (thin degil)  : full_clone: true
+  storage: local-lvm        # VM diskleri ve cloud-init diski (ZFS kullaniyorsaniz: local-zfs)
+  bridge: vmbr1
+  full_clone: false         # yukaridaki tabloya bakin
+  template:
+    vmid: 9049
+    name: rocky9-mysql-lab-tpl
+    image_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+    checksum_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2.CHECKSUM
+    image_dir: /var/lib/vz/template/mysql-lab
+
+guest:
+  user: rocky               # cloud-init kullanicisi (sudo NOPASSWD)
+  # Proxmox konsolundan (Console -> xterm.js) giris icin sifre. Bos: sifre yok, sadece ssh anahtari.
+  # ssh yine sadece anahtarla calisir. Mevcut VM'lere uygulamak icin: ./lab.py access
+  # ":" karakteri kullanmayin.
+  password: ""
+  # lab.py kendi anahtarini .lab/id_ed25519 olarak uretir ve VM'lere ekler.
+  # Mac'ten (Tailscale uzerinden) dogrudan ssh icin kendi public key'lerinizi ekleyin:
+  extra_ssh_keys: []
+  #  - ssh-ed25519 AAAA... serdar@mbp
+
+network:
+  cidr: 172.20.20.0/24
+  gateway: 172.20.20.1
+  nameservers: [1.1.1.1, 8.8.8.8]
+  # MySQL (3306/33060/33061) ve exporter portlari sadece bu kaynaklardan acilir. Router portlari herkese acik.
+  # Tailscale subnet router SNAT yapiyorsa (varsayilan) Mac'ten gelen trafik bu agdan gorunur.
+  # --snat-subnet-routes=false kullaniyorsaniz 100.64.0.0/10 ekleyin.
+  allow_from: [172.20.20.0/24]
+
+mysql:
+  # MySQL resmi yum reposu (8.4 LTS varsayilan acik gelir)
+  repo_rpm: https://repo.mysql.com/mysql84-community-release-el9-2.noarch.rpm
+  root_password: RootPass123!
+  innodb_buffer_pool_size: 2G
+
+cluster:
+  name: labcluster
+  admin_user: clusteradmin
+  admin_password: ClusterAdm123!
+  # Bir uye bu kadar saniye cevap vermezse gruptan atilir (MySQL varsayilani 5).
+  # Ayni fiziksel host'taki VM'lerde kisa takilmalar yuzunden gereksiz expel olmasin diye 10.
+  expel_timeout: 10
+  # Uygulama/test icin (cluster kurulduktan sonra primary'de olusturulur, tum node'lara replike olur)
+  app_db: appdb
+  app_user: appuser
+  app_password: AppPass123!
+
+monitoring:
+  # enabled: false + `./lab.py provision --only monitoring` -> exporter kaldirilir
+  node_exporter:            # tum node'lar (db + router)
+    enabled: true
+    version: "1.13.1"
+    port: 9100
+  mysqld_exporter:          # sadece db node'lari
+    enabled: true
+    version: "0.21.0"
+    port: 9104
+    user: exporter
+    password: ExporterPass123!
+  # up/provision/scrape komutlari .generated/prometheus-scrape.yml uretir
+  scrape_interval: 15s
+
+nodes:
+  db_defaults:
+    cores: 2
+    memory: 4096            # MB. Ballooning kapali; bu bellek VM'e sabit ayrilir.
+    root_disk: 20G          # cloud imaji 10G gelir, ilk acilista bu boyuta buyutulur
+    data_disk: 20G          # /var/lib/mysql icin ayri disk (XFS). Bos birakilirsa root diskte kalir.
+  # Ilk node seed'dir (cluster bunun uzerinde olusturulur). vmid, ip ve server_id benzersiz olmali.
+  db:
+    - { name: mysql1, vmid: 9041, ip: 172.20.20.41, server_id: 1 }
+    - { name: mysql2, vmid: 9042, ip: 172.20.20.42, server_id: 2 }
+    - { name: mysql3, vmid: 9043, ip: 172.20.20.43, server_id: 3 }
+  router:
+    name: myrouter
+    vmid: 9040
+    ip: 172.20.20.40
+    cores: 1
+    memory: 1024
+    root_disk: 20G
