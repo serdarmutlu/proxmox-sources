@@ -184,8 +184,14 @@ EOF
   mkdir -p "$SOFTWARE_HOST_DIR"
   local f missing=0
   for f in "$GRID_SOFTWARE" "$DB_SOFTWARE" "$OPATCH_FILE" "$PATCH_FILE"; do
-    [ -f "$SOFTWARE_HOST_DIR/$f" ] || { warn "eksik: $SOFTWARE_HOST_DIR/$f"; missing=1; }
+    [ -f "$SOFTWARE_HOST_DIR/$f" ] || { warn "eksik: $SOFTWARE_HOST_DIR/$f"; missing=1; continue; }
+    # The guests unzip as oracle (uid 54321) over NFS, so root-only files
+    # (e.g. 0600 after an scp) fail with "Permission denied".
+    if [ -z "$(find "$SOFTWARE_HOST_DIR/$f" -perm -o=r)" ]; then
+      chmod a+r "$SOFTWARE_HOST_DIR/$f"; log "okuma izni verildi: $f"
+    fi
   done
+  chmod a+rx "$SOFTWARE_HOST_DIR"
   if [ $missing = 0 ]; then log "Kurulum dosyaları tamam ($SOFTWARE_HOST_DIR)."
   else warn "Eksik dosyalar tamamlanmadan node1/node2/standby için 'provision' başlamaz. Farklı bir RU kullanıyorsanız config/install.env içindeki blok ona göre seçilmeli."; fi
 
@@ -422,9 +428,13 @@ remote_marker() { rssh "$1" "test -f /var/lib/ol9_19/$2" 2>/dev/null; }
 # The Vagrant-era scripts carry on after a failed step and always print
 # "Setup End", so a role only counts as done when its result can be seen.
 check_software_on_host() {
-  local r=$1 f miss=""
-  for f in $(role_soft "$r"); do [ -f "$SOFTWARE_HOST_DIR/$f" ] || miss="$miss $f"; done
+  local r=$1 f miss="" unreadable=""
+  for f in $(role_soft "$r"); do
+    if [ ! -f "$SOFTWARE_HOST_DIR/$f" ]; then miss="$miss $f"
+    elif [ -z "$(find "$SOFTWARE_HOST_DIR/$f" -perm -o=r)" ]; then unreadable="$unreadable $f"; fi
+  done
   [ -z "$miss" ] || die "$r için kurulum dosyaları eksik ($SOFTWARE_HOST_DIR):$miss"
+  [ -z "$unreadable" ] || die "$r: oracle kullanıcısı bu dosyaları okuyamaz (chmod a+r ya da 'prep'):$unreadable"
 }
 
 postcheck_role() {
