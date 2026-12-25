@@ -1,0 +1,126 @@
+# PostgreSQL 17 + Patroni HA lab - Proxmox VE (nested virtualization yok)
+# 3 x PostgreSQL/Patroni (+ etcd ayni node'larda) + 2 x HAProxy/keepalived (VIP); her biri ayri KVM guest.
+#
+# lab.py Proxmox host'unda root olarak calisir: qm ile VM'leri olusturur, ssh ile provision eder.
+# Sifrelerde tirnak, $, \ ve # kullanmayin. Surum numaralarini tirnak icinde yazin.
+
+cluster_name: pgha            # Patroni scope (DCS'te /service/pgha) ve etcd initial-cluster-token oneki
+timezone: Europe/Istanbul
+tag: pg-patroni-lab           # lab VM'lerine eklenen Proxmox etiketi. destroy sadece bu etiketli VM'leri siler.
+
+proxmox:
+  # VM diski tutabilen storage'lari gormek icin: pvesm status --content images
+  #   lvmthin / zfspool : full_clone: false (linked clone)
+  #   dir (or. "local") : full_clone: false (diskler otomatik qcow2 olur) ya da true
+  #   lvm (thin degil)  : full_clone: true
+  storage: local-lvm
+  bridge: vmbr1
+  full_clone: false
+  template:
+    # Varsayilan: primary/standby lab'iyla (../postgresql) ayni template. O lab'da ./lab.py template
+    # calistirildiysa bu adima gerek yok. MySQL lab'inin template'i: vmid 9049, rocky9-mysql-lab-tpl,
+    # image_dir /var/lib/vz/template/mysql-lab
+    vmid: 9019
+    name: rocky9-pg-lab-tpl
+    image_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+    checksum_url: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2.CHECKSUM
+    image_dir: /var/lib/vz/template/pg-lab
+
+guest:
+  user: rocky               # cloud-init kullanicisi (sudo NOPASSWD)
+  # Proxmox konsolundan (Console -> xterm.js) giris icin sifre. Bos: sifre yok. ":" kullanmayin.
+  password: ""
+  # Mac'ten (Tailscale uzerinden) dogrudan ssh icin kendi public key'leriniz:
+  extra_ssh_keys: []
+  #  - ssh-ed25519 AAAA... serdar@mbp
+
+network:
+  cidr: 172.20.20.0/24      # node'lar arasi trafik: replikasyon, pg_rewind, Patroni REST, etcd
+  gateway: 172.20.20.1
+  nameservers: [1.1.1.1, 8.8.8.8]
+  # Disaridan erisim (PostgreSQL 5432, HAProxy 5000/5001/7000, Patroni REST 8008, node_exporter):
+  # Tailscale subnet router SNAT yapiyorsa (varsayilan) Mac'ten gelen trafik bu agdan gorunur.
+  # --snat-subnet-routes=false kullaniyorsaniz 100.64.0.0/10 ekleyin.
+  allow_from: [172.20.20.0/24]
+
+postgres:
+  version: 17
+  port: 5432
+  password: postgres123          # superuser 'postgres'
+
+patroni:
+  version: "4.1.6"               # PyPI'dan venv'e kurulur (/opt/patroni). 5.0.0 16.12.2026'da cikti; denemek isterseniz yazin.
+  rest_port: 8008
+  rest_user: patroni             # REST API'nin degistiren uclari (switchover, restart, reload...) icin basic auth
+  rest_password: patroni123
+  replication_user: replicator
+  replication_password: repl123
+  rewind_user: rewind_user
+  rewind_password: rewind123
+  # Asagidakiler DCS'teki dinamik ayarlardir: ilk bootstrap'ta yazilir, sonraki provision'larda
+  # "cluster" adimi patronictl edit-config ile esitler.
+  ttl: 30
+  loop_wait: 10
+  retry_timeout: 10
+  maximum_lag_on_failover: 1048576   # byte; bundan fazla geride olan replika lider adayi olmaz
+  synchronous_mode: false            # true: Patroni bir replikayi senkron yapar (synchronous_standby_names'i kendisi yonetir)
+  synchronous_mode_strict: false     # true: senkron replika yoksa yazmalar bekler (veri kaybi sifir, erisilebilirlik duser)
+  parameters:                        # DCS'e yazilan PostgreSQL parametreleri (tum node'larda ayni)
+    max_connections: 200
+    shared_buffers: 512MB
+    wal_keep_size: 512MB
+    max_wal_senders: 10
+    max_replication_slots: 10
+    hot_standby_feedback: "on"
+    password_encryption: scram-sha-256
+
+etcd:
+  version: "3.6.18"              # GitHub release, sha256 dogrulamali
+  client_port: 2379
+  peer_port: 2380
+
+haproxy:
+  # keepalived ile haproxy node'lari arasinda gezen sanal IP. Bos birakilirsa keepalived kurulmaz,
+  # HAProxy'ye node IP'leriyle baglanilir.
+  vip: 172.20.20.20
+  vrrp_router_id: 51             # ayni L2 agda baska bir VRRP grubu varsa degistirin (1-255)
+  vrrp_password: vrrp123         # en fazla 8 karakter
+  rw_port: 5000                  # lider (okuma/yazma): Patroni GET /primary 200
+  ro_port: 5001                  # replikalar (salt okuma, round robin): Patroni GET /replica 200
+  stats_port: 7000               # HAProxy istatistik sayfasi (http://<vip>:7000/)
+
+app:
+  db: appdb
+  user: appuser
+  password: app123
+
+monitoring:
+  node_exporter:
+    enabled: true
+    version: "1.12.1"
+    port: 9100
+  scrape_interval: 15s           # .generated/prometheus-scrape.yml: node_exporter + Patroni /metrics + etcd /metrics
+
+extensions:
+  system_stats: true             # system_stats_<pg surumu> RPM'i Patroni node'larina kurulur. CREATE EXTENSION elle.
+
+nodes:
+  defaults:
+    cores: 2
+    memory: 2048            # MB. Ballooning kapali.
+    root_disk: 20G
+    data_disk: 20G          # patroni rolu varsa /var/lib/pgsql/<surum>, sadece etcd ise /var/lib/etcd. Bos: root diskte.
+  # roles: patroni, etcd, haproxy (bir node birden fazla rol tasiyabilir).
+  #   patroni : en az 2. Listedeki ilk patroni node'u ilk bootstrap'ta lider olur.
+  #   etcd    : tek sayi olmali (1, 3, 5). 3 uye 1 kaybi tolere eder.
+  #   haproxy : 0, 1 ya da 2+. VIP verilmisse keepalived kurulur; ilk haproxy node'u MASTER onceligi alir.
+  list:
+    - { name: pg-1, roles: [patroni, etcd], vmid: 9021, ip: 172.20.20.21 }
+    - { name: pg-2, roles: [patroni, etcd], vmid: 9022, ip: 172.20.20.22 }
+    - { name: pg-3, roles: [patroni, etcd], vmid: 9023, ip: 172.20.20.23 }
+    - { name: haproxy-1, roles: [haproxy], vmid: 9024, ip: 172.20.20.24, cores: 1, memory: 1024, data_disk: "" }
+    - { name: haproxy-2, roles: [haproxy], vmid: 9025, ip: 172.20.20.25, cores: 1, memory: 1024, data_disk: "" }
+  # Uretim benzeri ayri DCS icin yukaridaki pg node'larindan etcd'yi kaldirip sunlari ekleyin:
+  #  - { name: etcd-1, roles: [etcd], vmid: 9026, ip: 172.20.20.26, cores: 1, memory: 1024, data_disk: 5G }
+  #  - { name: etcd-2, roles: [etcd], vmid: 9027, ip: 172.20.20.27, cores: 1, memory: 1024, data_disk: 5G }
+  #  - { name: etcd-3, roles: [etcd], vmid: 9028, ip: 172.20.20.28, cores: 1, memory: 1024, data_disk: 5G }
